@@ -1,0 +1,113 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SLG Multi-Chain Arbitrage Command Hall</title>
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <header class="topbar glass">
+      <div class="brand">
+        <span class="pulse-dot" id="connDot"></span>
+        <div>
+          <h1>SLG MULTI-CHAIN ARBITRAGE</h1>
+          <p class="subtitle">Real-Time Cross-Chain &amp; CEX/DEX Quantitative HITL Engine</p>
+        </div>
+      </div>
+
+      <div class="api-connector">
+        <input id="apiBaseInput" type="text" placeholder="Backend URL (e.g. https://your-app.onrender.com)" />
+        <button id="saveApiBtn" class="btn btn-secondary">Connect</button>
+        <input id="bgMediaInput" type="text" placeholder="Custom BG Image/Video URL (optional)" />
+        <button id="applyBgBtn" class="btn btn-secondary">Set BG</button>
+      </div>
+    </header>
+
+    <section class="command-hall glass">
+      <div class="hall-media-layer" id="hallMediaLayer">
+        <img id="hallBgImg" class="hall-bg hidden" alt="Command Hall Background" />
+        <video id="hallBgVideo" class="hall-bg hidden" autoplay muted loop playsinline></video>
+      </div>
+      <canvas id="pipelineCanvas"></canvas>
+
+      <div class="hall-overlay-hud">
+        <div class="hud-badge">
+          <span class="label">ENGINE STAGE</span>
+          <span class="value" id="hudStage">CONNECTING...</span>
+        </div>
+        <div class="hud-badge">
+          <span class="label">DETAIL</span>
+          <span class="value-sm" id="hudDetail">Syncing with backend every 3s</span>
+        </div>
+        <div class="hud-metrics">
+          <div><span>Chains Online</span><strong id="mChains">0</strong></div>
+          <div><span>Routes Quoted</span><strong id="mRoutes">0</strong></div>
+          <div><span>Signals Sent</span><strong id="mSignals">0</strong></div>
+          <div><span>Invalidated</span><strong id="mInvalid">0</strong></div>
+          <div><span>Min Net %</span><strong id="mMinPct">-</strong></div>
+          <div><span>Size USD</span><strong id="mSizeUsd">-</strong></div>
+        </div>
+      </div>
+    </section>
+
+    <section class="controls-bar glass">
+      <button id="btnTriggerScan" class="btn btn-primary">&#9889; Trigger Live Scan</button>
+      <button id="btnApprovePending" class="btn btn-approve">&#9989; Approve Pending</button>
+      <button id="btnRejectPending" class="btn btn-reject">&#10060; Reject</button>
+      <button id="btnLiquidityStatus" class="btn btn-info">&#128202; Execution &amp; Liquidity Status</button>
+      <span class="sync-stamp" id="syncStamp">Last Sync: Never</span>
+    </section>
+
+    <main class="desk-grid">
+      <section class="panel glass">
+        <div class="panel-header">
+          <h2>Live Multi-Chain Route &amp; Fee Scanner</h2>
+          <span class="pill" id="oppCountPill">0 routes</span>
+        </div>
+        <div class="table-wrap">
+          <table>
+            <thead>
+              <tr>
+                <th>Pair</th>
+                <th>Cycle Path (Src &#8594; DEX &#8594; Bridge &#8594; Dst)</th>
+                <th>Gross %</th>
+                <th>All Fees ($)</th>
+                <th>Net Profit</th>
+                <th>Liquidity (Src / Dst)</th>
+                <th>Status</th>
+              </tr>
+            </thead>
+            <tbody id="oppTableBody">
+              <tr><td colspan="7" class="empty-cell">Waiting for backend telemetry...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </section>
+
+      <section class="panel glass">
+        <div class="panel-header">
+          <h2>Telegram HITL Signals &amp; Invalidation Desk</h2>
+          <span class="pill" id="sigCountPill">0 signals</span>
+        </div>
+        <div id="signalsList" class="signals-list">
+          <div class="empty-cell">No signals emitted yet.</div>
+        </div>
+      </section>
+    </main>
+
+    <div id="liqModal" class="modal hidden">
+      <div class="modal-card glass">
+        <div class="modal-header">
+          <h3>&#128202; Execution &amp; Multi-Chain Liquidity Status</h3>
+          <button id="closeModalBtn" class="btn btn-secondary">Close</button>
+        </div>
+        <div id="liqModalBody" class="modal-body">Loading live RPC &amp; wallet diagnostics...</div>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

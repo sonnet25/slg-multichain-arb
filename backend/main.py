@@ -1,0 +1,204 @@
+import asyncio
+import contextlib
+import time
+import httpx
+from starlette.applications import Starlette
+from starlette.middleware import Middleware
+from starlette.middleware.cors import CORSMiddleware
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.routing import Route
+
+from backend.arb_engine import (
+    ENGINE_STATE, execute_hitl_approval, execute_hitl_rejection, run_scan_cycle,
+)
+from backend.config import settings
+from backend.database import (
+    get_invalidation_logs, get_recent_opportunities, get_signals, init_db,
+)
+from backend.market_feeds import check_rpc_health, fetch_bybit_usdt_balance
+from backend.telegram_bot import answer_callback_query, send_telegram_notice
+
+_BG_TASK = None
+
+
+async def _background_scanner() -> None:
+    await asyncio.sleep(2)
+    while True:
+        await run_scan_cycle()
+        await asyncio.sleep(settings.SCAN_INTERVAL_SECONDS)
+
+
+@contextlib.asynccontextmanager
+async def lifespan(app: Starlette):
+    global _BG_TASK
+    init_db()
+    _BG_TASK = asyncio.create_task(_background_scanner())
+    try:
+        yield
+    finally:
+        if _BG_TASK:
+            _BG_TASK.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await _BG_TASK
+
+
+async def health(request: Request) -> JSONResponse:
+    return JSONResponse({
+        "status": "ok", "service": "slg-multichain-arb", "db": "connected",
+        "engine_stage": ENGINE_STATE["stage"], "last_scan_at": ENGINE_STATE["last_scan_at"],
+        "timestamp": time.time(),
+    })
+
+
+async def api_engine_state(request: Request) -> JSONResponse:
+    pending = get_signals(limit=10, status="PENDING_APPROVAL")
+    approved = get_signals(limit=5, status="APPROVED")
+    return JSONResponse({
+        **ENGINE_STATE,
+        "pending_count": len(pending), "approved_count": len(approved),
+        "min_net_profit_pct": settings.MIN_NET_PROFIT_PCT,
+        "investment_usd": settings.INVESTMENT_USD,
+        "scan_interval_seconds": settings.SCAN_INTERVAL_SECONDS,
+        "server_time": time.time(),
+    })
+
+
+async def api_opportunities(request: Request) -> JSONResponse:
+    limit = int(request.query_params.get("limit", "35"))
+    return JSONResponse({"opportunities": get_recent_opportunities(limit=limit)})
+
+
+async def api_signals(request: Request) -> JSONResponse:
+    limit = int(request.query_params.get("limit", "30"))
+    status = request.query_params.get("status")
+    return JSONResponse({
+        "signals": get_signals(limit=limit, status=status),
+        "invalidations": get_invalidation_logs(limit=20),
+    })
+
+
+async def api_trigger_scan(request: Request) -> JSONResponse:
+    return JSONResponse(await run_scan_cycle())
+
+
+async def api_approve_signal(request: Request) -> JSONResponse:
+    signal_id = request.path_params["signal_id"]
+    async with httpx.AsyncClient() as client:
+        res = await execute_hitl_approval(client, signal_id, actor="Dashboard")
+    if res.get("ok"):
+        ENGINE_STATE["stage"] = "EXECUTING / APPROVED"
+        ENGINE_STATE["stage_detail"] = f"Signal {signal_id} approved & verified for execution"
+    return JSONResponse(res, status_code=200 if res.get("ok") else 400)
+
+
+async def api_reject_signal(request: Request) -> JSONResponse:
+    signal_id = request.path_params["signal_id"]
+    async with httpx.AsyncClient() as client:
+        res = await execute_hitl_rejection(client, signal_id, actor="Dashboard")
+    if res.get("ok"):
+        ENGINE_STATE["stage"] = "INVALIDATED / RETURNED"
+        ENGINE_STATE["stage_detail"] = f"Signal {signal_id} rejected by operator"
+    return JSONResponse(res, status_code=200 if res.get("ok") else 400)
+
+
+async def api_liquidity_status(request: Request) -> JSONResponse:
+    async with httpx.AsyncClient() as client:
+        rpc_health, bybit_bal = await asyncio.gather(
+            check_rpc_health(client), fetch_bybit_usdt_balance(client),
+        )
+    return JSONResponse({
+        "rpc_chains": rpc_health, "bybit_usdt_balance": bybit_bal,
+        "evm_wallet": settings.EVM_WALLET_ADDRESS or "Not Configured",
+        "sol_wallet": settings.SOL_WALLET_ADDRESS or "Not Configured",
+        "min_pool_liquidity_usd": settings.MIN_POOL_LIQUIDITY_USD,
+        "invalidations": get_invalidation_logs(limit=15),
+    })
+
+
+async def telegram_webhook(request: Request) -> JSONResponse:
+    try:
+        update = await request.json()
+    except Exception:
+        return JSONResponse({"ok": False, "error": "Invalid JSON"}, status_code=400)
+
+    async with httpx.AsyncClient() as client:
+        cb = update.get("callback_query")
+        if cb:
+            chat_id = str((cb.get("message") or {}).get("chat", {}).get("id") or "")
+            if settings.TELEGRAM_AUTHORIZED_CHAT_ID and chat_id != str(settings.TELEGRAM_AUTHORIZED_CHAT_ID):
+                await answer_callback_query(client, cb["id"], "Unauthorized chat")
+                return JSONResponse({"ok": True})
+
+            data = str(cb.get("data") or "")
+            if data.startswith("approve:"):
+                sig_id = data.split(":", 1)[1]
+                res = await execute_hitl_approval(client, sig_id, actor="Telegram")
+                if res.get("ok"):
+                    ENGINE_STATE["stage"] = "EXECUTING / APPROVED"
+                    ENGINE_STATE["stage_detail"] = f"Signal {sig_id} approved via Telegram"
+                    await answer_callback_query(client, cb["id"], f"Approved {sig_id}")
+                else:
+                    await answer_callback_query(client, cb["id"], f"Invalidated: {res.get('error')}")
+            elif data.startswith("reject:"):
+                sig_id = data.split(":", 1)[1]
+                await execute_hitl_rejection(client, sig_id, actor="Telegram")
+                ENGINE_STATE["stage"] = "INVALIDATED / RETURNED"
+                ENGINE_STATE["stage_detail"] = f"Signal {sig_id} rejected via Telegram"
+                await answer_callback_query(client, cb["id"], f"Rejected {sig_id}")
+            return JSONResponse({"ok": True})
+
+        msg = update.get("message")
+        if msg:
+            chat_id = str((msg.get("chat") or {}).get("id") or "")
+            if settings.TELEGRAM_AUTHORIZED_CHAT_ID and chat_id != str(settings.TELEGRAM_AUTHORIZED_CHAT_ID):
+                return JSONResponse({"ok": True})
+
+            text = (msg.get("text") or "").strip().lower()
+            if text.startswith("/scan"):
+                await send_telegram_notice(client, "\u26a1 Triggering live multi-chain arbitrage scan...")
+                res = await run_scan_cycle()
+                await send_telegram_notice(
+                    client,
+                    f"\u2705 Scan {res.get('cycle_id', '')} finished: "
+                    f"{res.get('routes_evaluated', 0)} routes quoted, "
+                    f"{res.get('signals_emitted', 0)} signal(s) emitted.",
+                )
+            elif text.startswith("/status"):
+                await send_telegram_notice(
+                    client,
+                    f"\U0001f310 <b>SLG Engine Status</b>\n"
+                    f"Stage: <b>{ENGINE_STATE['stage']}</b>\n"
+                    f"Chains Online: {ENGINE_STATE['chains_online']}\n"
+                    f"Routes Evaluated: {ENGINE_STATE['routes_evaluated']}\n"
+                    f"Signals Emitted: {ENGINE_STATE['signals_emitted']}\n"
+                    f"Invalidated: {ENGINE_STATE['signals_invalidated']}",
+                )
+            elif text.startswith("/pending"):
+                pending = get_signals(limit=10, status="PENDING_APPROVAL")
+                if not pending:
+                    await send_telegram_notice(client, "No pending signals awaiting approval.")
+                else:
+                    summary = "\n".join(
+                        f"\u2022 <code>{p['id']}</code> | {p['pair']} | +{p['net_profit_pct']:.2f}%"
+                        for p in pending
+                    )
+                    await send_telegram_notice(client, f"<b>Pending Signals:</b>\n{summary}")
+
+    return JSONResponse({"ok": True})
+
+
+routes = [
+    Route("/health", health, methods=["GET"]),
+    Route("/api/engine-state", api_engine_state, methods=["GET"]),
+    Route("/api/opportunities", api_opportunities, methods=["GET"]),
+    Route("/api/signals", api_signals, methods=["GET"]),
+    Route("/api/scan", api_trigger_scan, methods=["POST"]),
+    Route("/api/signals/{signal_id}/approve", api_approve_signal, methods=["POST"]),
+    Route("/api/signals/{signal_id}/reject", api_reject_signal, methods=["POST"]),
+    Route("/api/liquidity-status", api_liquidity_status, methods=["GET"]),
+    Route("/api/telegram/webhook", telegram_webhook, methods=["POST"]),
+]
+
+middleware = [Middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])]
+app = Starlette(routes=routes, middleware=middleware, lifespan=lifespan)

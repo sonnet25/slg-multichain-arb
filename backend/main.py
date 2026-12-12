@@ -189,6 +189,7 @@ async def telegram_webhook(request: Request) -> JSONResponse:
 
 
 routes = [
+    Route("/", health, methods=["GET"]),
     Route("/health", health, methods=["GET"]),
     Route("/api/engine-state", api_engine_state, methods=["GET"]),
     Route("/api/opportunities", api_opportunities, methods=["GET"]),

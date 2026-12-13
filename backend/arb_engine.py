@@ -12,8 +12,9 @@ from backend.database import (
 )
 from backend.groq_ai import validate_route_with_groq
 from backend.market_feeds import (
-    check_rpc_health, fetch_bybit_tickers, fetch_dexscreener_chain_pools, fetch_dexscreener_chain_multi_pools,
-    fetch_jupiter_quote, fetch_lifi_quote,
+    check_rpc_health, fetch_bybit_tickers, fetch_dexscreener_chain_pools,
+    fetch_dexscreener_chain_multi_pools, fetch_jupiter_quote,
+    fetch_kyberswap_quote, fetch_lifi_quote, fetch_paraswap_quote,
 )
 from backend.telegram_bot import (
     remove_inline_buttons, send_invalidation_alert, send_telegram_notice, send_telegram_signal,

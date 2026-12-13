@@ -23,12 +23,12 @@ const ctx = canvas.getContext("2d");
 
 apiBaseInput.value = apiBase;
 const savedBg = localStorage.getItem("slg_bg_media") || "";
-if (savedBg) { bgMediaInput.value = savedBg; applyBackgroundMedia(savedBg); }
+applyBackgroundMedia(savedBg || "duo_hall.mp4"); if (savedBg) bgMediaInput.value = savedBg;
 
 function applyBackgroundMedia(url) {
   hallBgImg.classList.add("hidden");
   hallBgVideo.classList.add("hidden");
-  if (!url) return;
+  if (!url) url = "duo_hall.mp4";
   if (/\.(mp4|webm|ogg)(\?.*)?$/i.test(url)) {
     hallBgVideo.src = url; hallBgVideo.classList.remove("hidden");
   } else {
@@ -189,14 +189,16 @@ function drawPipelineCanvas() {
   const rect = canvas.parentElement.getBoundingClientRect();
   canvas.width = rect.width; canvas.height = rect.height;
   ctx.clearRect(0, 0, canvas.width, canvas.height);
-  const w = canvas.width, h = canvas.height, y = h * 0.68, padX = Math.max(60, w * 0.08);
-  const stepX = (w - padX * 2) / (PIPELINE_NODES.length - 1);
+  const w = canvas.width, h = canvas.height, y = h - 54;
+  const padX = Math.max(36, w * 0.08), stepX = (w - padX * 2) / (PIPELINE_NODES.length - 1);
   let activeIdx = PIPELINE_NODES.findIndex(n => n.key === currentStage);
   if (activeIdx === -1) activeIdx = 4;
+  const compact = w < 560;
+  const shortLabels = ["SCAN", "LIQ & FEE", "GROQ AI", "TELEGRAM", "FINAL"];
 
   for (let i = 0; i < PIPELINE_NODES.length - 1; i++) {
     const x1 = padX + i * stepX, x2 = padX + (i + 1) * stepX;
-    ctx.strokeStyle = i < activeIdx ? "rgba(16, 185, 129, 0.7)" : "rgba(56, 189, 248, 0.25)";
+    ctx.strokeStyle = i < activeIdx ? "rgba(16, 185, 129, 0.8)" : "rgba(56, 189, 248, 0.3)";
     ctx.lineWidth = 3; ctx.beginPath(); ctx.moveTo(x1, y); ctx.lineTo(x2, y); ctx.stroke();
     const px = x1 + (x2 - x1) * ((pulseOffset + i * 0.22) % 1);
     ctx.fillStyle = "#38bdf8"; ctx.beginPath(); ctx.arc(px, y, 4, 0, Math.PI * 2); ctx.fill();
@@ -204,17 +206,20 @@ function drawPipelineCanvas() {
   PIPELINE_NODES.forEach((node, idx) => {
     const x = padX + idx * stepX, isAct = idx === activeIdx;
     const isInv = isAct && currentStage.includes("INVALIDATED"), isApp = isAct && currentStage.includes("APPROVED");
-    const color = isInv ? "#f43f5e" : (isApp ? "#10b981" : (isAct ? "#38bdf8" : "#475569"));
+    const color = isInv ? "#f43f5e" : (isApp ? "#10b981" : (isAct ? "#38bdf8" : "#64748b"));
     ctx.fillStyle = "rgba(2, 6, 23, 0.9)"; ctx.strokeStyle = color; ctx.lineWidth = isAct ? 3.5 : 2;
-    ctx.beginPath(); ctx.arc(x, y, isAct ? 17 : 12, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
+    ctx.beginPath(); ctx.arc(x, y, isAct ? 15 : 10, 0, Math.PI * 2); ctx.fill(); ctx.stroke();
     if (isAct) {
-      ctx.beginPath(); ctx.arc(x, y, 23 + Math.sin(pulseOffset * Math.PI * 2) * 3, 0, Math.PI * 2);
-      ctx.strokeStyle = color + "55"; ctx.lineWidth = 2; ctx.stroke();
+      ctx.beginPath(); ctx.arc(x, y, 21 + Math.sin(pulseOffset * Math.PI * 2) * 3, 0, Math.PI * 2);
+      ctx.strokeStyle = color + "66"; ctx.lineWidth = 2; ctx.stroke();
     }
-    ctx.fillStyle = isAct ? "#ffffff" : "#94a3b8";
-    ctx.font = `${isAct ? "700" : "500"} 11px Inter, sans-serif`; ctx.textAlign = "center";
-    const lbl = idx === 4 && isInv ? "INVALIDATED / RETURNED" : (idx === 4 && isApp ? "EXECUTING / APPROVED" : node.label);
-    ctx.fillText(lbl, x, y + 36);
+    ctx.fillStyle = isAct ? "#ffffff" : "#cbd5e1";
+    ctx.font = `${isAct ? "700" : "500"} ${compact ? "9.5px" : "11px"} Inter, sans-serif`;
+    ctx.textAlign = "center";
+    let lbl = compact ? shortLabels[idx] : node.label;
+    if (idx === 4 && isInv) lbl = compact ? "INVALID" : "INVALIDATED / RETURNED";
+    if (idx === 4 && isApp) lbl = compact ? "APPROVED" : "EXECUTING / APPROVED";
+    ctx.fillText(lbl, x, y + 30);
   });
   pulseOffset = (pulseOffset + 0.012) % 1;
   requestAnimationFrame(drawPipelineCanvas);

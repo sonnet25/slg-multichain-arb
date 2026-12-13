@@ -344,7 +344,7 @@ async def run_scan_cycle() -> Dict[str, Any]:
                                 candidates.append((raw_spread, sym, src_ck, dst_ck, src_p, dst_p))
 
                 candidates.sort(key=lambda x: x[0], reverse=True)
-                top_candidates = candidates[:8]
+                top_candidates = candidates[:5]
 
                 ENGINE_STATE["stage"] = "LIQUIDITY & FEE CHECK"
                 ENGINE_STATE["stage_detail"] = f"Quoting {len(top_candidates)} live routes via LI.FI & Jupiter"
@@ -352,6 +352,7 @@ async def run_scan_cycle() -> Dict[str, Any]:
                 evaluated_rows: List[Dict[str, Any]] = []
                 qualified_routes: List[Dict[str, Any]] = []
                 for _, sym, src_ck, dst_ck, src_p, dst_p in top_candidates:
+                    await asyncio.sleep(0.35)
                     res = await evaluate_full_cycle_route(
                         client, sym, src_ck, dst_ck, src_p, dst_p, settings.INVESTMENT_USD
                     )

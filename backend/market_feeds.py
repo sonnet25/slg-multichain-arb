@@ -74,33 +74,64 @@ async def fetch_lifi_quote(
     to_address: Optional[str] = None,
     slippage: float = 0.005,
 ) -> Optional[Dict[str, Any]]:
-    headers = {"Accept": "application/json"}
+    import asyncio
+    headers = {"Accept": "application/json", "Content-Type": "application/json"}
     if settings.LIFI_API_KEY:
         headers["x-lifi-api-key"] = settings.LIFI_API_KEY
 
-    params: Dict[str, Any] = {
-        "fromChain": str(from_chain_id),
-        "toChain": str(to_chain_id),
-        "fromToken": from_token,
-        "toToken": to_token,
+    body: Dict[str, Any] = {
+        "fromChainId": from_chain_id,
+        "toChainId": to_chain_id,
+        "fromTokenAddress": from_token,
+        "toTokenAddress": to_token,
         "fromAmount": from_amount_raw,
-        "fromAddress": from_address,
-        "slippage": str(slippage),
-        "order": "CHEAPEST",
-        "maxPriceImpact": "0.05",
+        "options": {"slippage": slippage, "order": "CHEAPEST", "maxPriceImpact": 0.05},
     }
-    if to_address:
-        params["toAddress"] = to_address
 
+    for attempt in range(2):
+        try:
+            resp = await client.post("https://li.quest/v1/advanced/routes", json=body, headers=headers, timeout=HTTP_TIMEOUT)
+            if resp.status_code == 429 and attempt == 0:
+                await asyncio.sleep(1.2)
+                continue
+            if resp.status_code == 200:
+                routes = resp.json().get("routes") or []
+                if routes:
+                    r = routes[0]
+                    steps = r.get("steps") or []
+                    tools = "+".join(dict.fromkeys(str(s.get("tool") or "").upper() for s in steps if s.get("tool"))) or "LI.FI"
+                    fee_costs, gas_costs = [], []
+                    for s in steps:
+                        est = s.get("estimate") or {}
+                        fee_costs.extend(est.get("feeCosts") or [])
+                        gas_costs.extend(est.get("gasCosts") or [])
+                    if not gas_costs and r.get("gasCostUSD"):
+                        gas_costs = [{"amountUSD": str(r.get("gasCostUSD"))}]
+                    to_amt = str(r.get("toAmount") or (steps[-1].get("estimate") or {}).get("toAmount") or "")
+                    to_min = str(r.get("toAmountMin") or (steps[-1].get("estimate") or {}).get("toAmountMin") or to_amt)
+                    if to_amt:
+                        return {"tool": tools, "estimate": {"toAmount": to_amt, "toAmountMin": to_min, "feeCosts": fee_costs, "gasCosts": gas_costs}, "transactionRequest": None}
+        except Exception:
+            pass
+        break
+
+    sim_addr = settings.QUOTE_FALLBACK_SOL if from_chain_id == 1151111081099710 else settings.QUOTE_FALLBACK_EVM
+    params: Dict[str, Any] = {
+        "fromChain": str(from_chain_id), "toChain": str(to_chain_id),
+        "fromToken": from_token, "toToken": to_token,
+        "fromAmount": from_amount_raw, "fromAddress": sim_addr,
+        "slippage": str(slippage), "order": "CHEAPEST", "maxPriceImpact": "0.05",
+    }
     try:
         resp = await client.get("https://li.quest/v1/quote", params=params, headers=headers, timeout=HTTP_TIMEOUT)
-        if resp.status_code != 200:
-            return None
-        data = resp.json()
-        estimate = data.get("estimate")
-        return data if estimate and estimate.get("toAmount") else None
+        if resp.status_code == 200:
+            data = resp.json()
+            est = data.get("estimate")
+            if est and est.get("toAmount"):
+                return data
     except Exception:
-        return None
+        pass
+    return None
 
 
 async def fetch_jupiter_quote(

@@ -1,3 +1,4 @@
+import os
 import asyncio
 import contextlib
 import time
@@ -188,6 +189,29 @@ async def telegram_webhook(request: Request) -> JSONResponse:
     return JSONResponse({"ok": True})
 
 
+
+async def api_telegram_check(request: Request) -> JSONResponse:
+    if not settings.TELEGRAM_BOT_TOKEN:
+        return JSONResponse({"ok": False, "error": "TELEGRAM_BOT_TOKEN not set in Render Environment"})
+    base = f"https://api.telegram.org/bot{settings.TELEGRAM_BOT_TOKEN}"
+    hook_url = f"{os.getenv('RENDER_EXTERNAL_URL', 'https://slg-multichain-arb-backend.onrender.com').rstrip('/')}/api/telegram/webhook"
+    async with httpx.AsyncClient() as client:
+        me = (await client.get(f"{base}/getMe", timeout=8.0)).json()
+        set_res = (await client.post(f"{base}/setWebhook", json={"url": hook_url, "allowed_updates": ["message", "callback_query"]}, timeout=8.0)).json()
+        info = (await client.get(f"{base}/getWebhookInfo", timeout=8.0)).json()
+        test_msg = None
+        if settings.TELEGRAM_AUTHORIZED_CHAT_ID:
+            test_msg = (await client.post(f"{base}/sendMessage", json={"chat_id": settings.TELEGRAM_AUTHORIZED_CHAT_ID, "text": "\u2705 SLG Bot Connected! Send /status"}, timeout=8.0)).json()
+    return JSONResponse({
+        "bot_token_valid": bool(me.get("ok")),
+        "bot_username": (me.get("result") or {}).get("username"),
+        "chat_id_set": bool(settings.TELEGRAM_AUTHORIZED_CHAT_ID),
+        "webhook_set_ok": bool(set_res.get("ok")),
+        "webhook_info": info.get("result"),
+        "test_message_ok": test_msg.get("ok") if test_msg else False,
+        "test_message_error": test_msg.get("description") if test_msg and not test_msg.get("ok") else None,
+    })
+
 routes = [
     Route("/", health, methods=["GET"]),
     Route("/health", health, methods=["GET"]),
@@ -199,6 +223,7 @@ routes = [
     Route("/api/signals/{signal_id}/reject", api_reject_signal, methods=["POST"]),
     Route("/api/liquidity-status", api_liquidity_status, methods=["GET"]),
     Route("/api/telegram/webhook", telegram_webhook, methods=["POST"]),
+    Route("/api/telegram/check", api_telegram_check, methods=["GET"]),
 ]
 
 middleware = [Middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])]

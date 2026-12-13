@@ -63,6 +63,62 @@ async def fetch_dexscreener_chain_pools(client: httpx.AsyncClient, chain_key: st
     return best_pools
 
 
+
+VALID_QUOTES = {"USDC", "USDT", "WETH", "ETH", "SOL", "WSOL", "WBNB", "BNB", "POL", "WMATIC"}
+
+async def fetch_dexscreener_chain_multi_pools(client: httpx.AsyncClient, chain_key: str) -> Dict[str, Any]:
+    chain_cfg = CHAINS[chain_key]
+    ds_chain = chain_cfg["dexscreener_id"]
+    addr_to_sym: Dict[str, str] = {}
+    addresses: List[str] = []
+    for sym, tok_cfg in TRACKED_TOKENS.items():
+        if chain_key in tok_cfg["chains"]:
+            addr = tok_cfg["chains"][chain_key]["address"]
+            addr_to_sym[addr.lower()] = sym
+            addresses.append(addr)
+    if not addresses:
+        return {"best": {}, "by_dex": {}}
+
+    url = f"https://api.dexscreener.com/tokens/v1/{ds_chain}/{','.join(addresses)}"
+    best_pools: Dict[str, Dict[str, Any]] = {}
+    by_dex: Dict[str, Dict[str, Dict[str, Any]]] = {}
+    try:
+        resp = await client.get(url, timeout=HTTP_TIMEOUT)
+        if resp.status_code != 200:
+            return {"best": {}, "by_dex": {}}
+        pairs = resp.json()
+        if not isinstance(pairs, list):
+            return {"best": {}, "by_dex": {}}
+        for p in pairs:
+            base = p.get("baseToken") or {}
+            sym = addr_to_sym.get((base.get("address") or "").lower())
+            if not sym:
+                continue
+            quote_sym = str((p.get("quoteToken") or {}).get("symbol") or "").upper()
+            if quote_sym not in VALID_QUOTES:
+                continue
+            liq_usd = float((p.get("liquidity") or {}).get("usd") or 0.0)
+            price_usd = float(p.get("priceUsd") or 0.0)
+            vol_24h = float((p.get("volume") or {}).get("h24") or 0.0)
+            dex_id = str(p.get("dexId") or "unknown").lower()
+            if price_usd <= 0 or liq_usd < 15000 or vol_24h < 5000:
+                continue
+            pool_obj = {
+                "symbol": sym, "chain": chain_key, "dex_id": dex_id,
+                "pair_address": str(p.get("pairAddress") or ""), "quote_symbol": quote_sym,
+                "price_usd": price_usd, "liquidity_usd": liq_usd, "volume_24h_usd": vol_24h,
+            }
+            prev = best_pools.get(sym)
+            if prev is None or liq_usd > prev["liquidity_usd"]:
+                best_pools[sym] = pool_obj
+            sym_map = by_dex.setdefault(sym, {})
+            prev_dex = sym_map.get(dex_id)
+            if prev_dex is None or liq_usd > prev_dex["liquidity_usd"]:
+                sym_map[dex_id] = pool_obj
+    except Exception:
+        return {"best": {}, "by_dex": {}}
+    return {"best": best_pools, "by_dex": by_dex}
+
 async def fetch_lifi_quote(
     client: httpx.AsyncClient,
     from_chain_id: int,
@@ -158,19 +214,21 @@ async def fetch_jupiter_quote(
 
 async def fetch_bybit_tickers(client: httpx.AsyncClient) -> Dict[str, Dict[str, float]]:
     wanted = {cfg["bybit_symbol"]: sym for sym, cfg in TRACKED_TOKENS.items() if cfg.get("bybit_symbol")}
+    wanted.update({"1000PEPEUSDT": "PEPE", "1000BONKUSDT": "BONK"})
     out: Dict[str, Dict[str, float]] = {}
     try:
         resp = await client.get("https://api.bybit.com/v5/market/tickers", params={"category": "spot"}, timeout=HTTP_TIMEOUT)
         if resp.status_code != 200:
             return out
         for item in (resp.json().get("result") or {}).get("list") or []:
-            bsym = item.get("symbol")
+            bsym = str(item.get("symbol") or "")
             if bsym in wanted:
-                bid = float(item.get("bid1Price") or 0.0)
-                ask = float(item.get("ask1Price") or 0.0)
-                last = float(item.get("lastPrice") or 0.0)
+                div = 1000.0 if bsym.startswith("1000") else 1.0
+                bid = float(item.get("bid1Price") or 0.0) / div
+                ask = float(item.get("ask1Price") or 0.0) / div
+                last = float(item.get("lastPrice") or 0.0) / div
                 if bid > 0 and ask > 0:
-                    out[wanted[bsym]] = {"bid": bid, "ask": ask, "last": last, "mid": (bid + ask) / 2.0}
+                    out[wanted[bsym]] = {"bid": bid, "ask": ask, "last": last, "mid": (bid + ask) / 2.0, "symbol": bsym}
     except Exception:
         pass
     return out

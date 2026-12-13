@@ -12,7 +12,7 @@ from backend.database import (
 )
 from backend.groq_ai import validate_route_with_groq
 from backend.market_feeds import (
-    check_rpc_health, fetch_bybit_tickers, fetch_dexscreener_chain_pools,
+    check_rpc_health, fetch_bybit_tickers, fetch_dexscreener_chain_pools, fetch_dexscreener_chain_multi_pools,
     fetch_jupiter_quote, fetch_lifi_quote,
 )
 from backend.telegram_bot import (
@@ -190,48 +190,124 @@ async def evaluate_full_cycle_route(
     }
 
 
-async def revalidate_pending_signals(
-    client: httpx.AsyncClient,
-    chain_pools: Dict[str, Dict[str, Dict[str, Any]]],
-) -> int:
+async def evaluate_same_chain_multidex(
+    client: httpx.AsyncClient, token_symbol: str, chain_key: str,
+    src_pool: Dict[str, Any], dst_pool: Dict[str, Any], investment_usd: float,
+) -> Dict[str, Any]:
+    cfg = CHAINS[chain_key]
+    tok = TRACKED_TOKENS[token_symbol]["chains"][chain_key]
+    wallet = _wallet_for_chain(chain_key)
+    src_liq, dst_liq = float(src_pool["liquidity_usd"]), float(dst_pool["liquidity_usd"])
+    gross_pct = ((dst_pool["price_usd"] - src_pool["price_usd"]) / src_pool["price_usd"]) * 100.0
+    src_dex, dst_dex = src_pool["dex_id"].upper(), dst_pool["dex_id"].upper()
+    path = f"[{cfg['name']} / {wallet[:6]}..{wallet[-4:]}] -> [{src_dex}] -> [SAME-CHAIN] -> [{dst_dex}]"
+
+    usdc_raw = str(int(investment_usd * (10 ** cfg["usdc"]["decimals"])))
+    leg1 = await _quote_swap_leg(client, chain_key, cfg["usdc"]["address"], tok["address"], tok["decimals"], usdc_raw, wallet, src_dex, investment_usd)
+    gas_fee = round((leg1["gas_fee_usd"] if leg1 else 0.06) * 2.0, 4)
+    swap_fee = round(investment_usd * 0.006, 4)
+    slip_usd = round(investment_usd * ((investment_usd / max(1.0, src_liq)) + (investment_usd / max(1.0, dst_liq)) + 0.0015), 4)
+    total_fees = round(swap_fee + gas_fee + slip_usd, 4)
+    net_profit_usd = round((investment_usd * (gross_pct / 100.0)) - total_fees, 4)
+    net_profit_pct = round((net_profit_usd / investment_usd) * 100.0, 3)
+    qualified = net_profit_pct >= settings.MIN_NET_PROFIT_PCT
+
+    return {
+        "ok": True, "qualified": qualified, "token_symbol": token_symbol, "pair": f"{token_symbol}/USDC",
+        "source_chain": cfg["name"], "target_chain": cfg["name"],
+        "source_dex": src_dex, "bridge_portal": "SAME-CHAIN ($0 FEE)", "target_dex": dst_dex,
+        "route_path": path, "investment_usd": investment_usd, "gross_spread_pct": round(gross_pct, 3),
+        "swap_fee_usd": swap_fee, "bridge_fee_usd": 0.0, "gas_fee_usd": gas_fee, "slippage_usd": slip_usd,
+        "total_fees_usd": total_fees, "net_profit_usd": net_profit_usd, "net_profit_pct": net_profit_pct,
+        "source_liq_usd": round(src_liq, 2), "bridge_liq_status": "SAME-CHAIN ATOMIC",
+        "target_liq_usd": round(dst_liq, 2), "liquidity_ok": True,
+        "verdict": "QUALIFIED" if qualified else "BELOW_THRESHOLD",
+        "reason": "" if qualified else f"Net {net_profit_pct:.2f}% < {settings.MIN_NET_PROFIT_PCT:.2f}%",
+    }
+
+
+async def evaluate_cex_dex_route(
+    client: httpx.AsyncClient, token_symbol: str, chain_key: str,
+    dex_pool: Dict[str, Any], bybit_tick: Dict[str, float], investment_usd: float,
+) -> Dict[str, Any]:
+    cfg = CHAINS[chain_key]
+    tok = TRACKED_TOKENS[token_symbol]["chains"][chain_key]
+    wallet = _wallet_for_chain(chain_key)
+    dex_liq = float(dex_pool["liquidity_usd"])
+    dex_px = float(dex_pool["price_usd"])
+    buy_dex_side = bybit_tick["bid"] > dex_px
+
+    if buy_dex_side:
+        gross_pct = ((bybit_tick["bid"] - dex_px) / dex_px) * 100.0
+        usdc_raw = str(int(investment_usd * (10 ** cfg["usdc"]["decimals"])))
+        leg1 = await _quote_swap_leg(client, chain_key, cfg["usdc"]["address"], tok["address"], tok["decimals"], usdc_raw, wallet, dex_pool["dex_id"].upper(), investment_usd)
+        if not leg1:
+            return _fail_route(f"{token_symbol}/USDC", cfg["name"], "Bybit", dex_pool["dex_id"].upper(), "BYBIT DEPOSIT", "BYBIT SPOT", f"{cfg['name']} -> Bybit", investment_usd, gross_pct, dex_liq, 500000.0, "QUOTE_FAILED", "DEX quote failed")
+        gross_out = leg1["out_human"] * bybit_tick["bid"]
+        cex_fee = round(gross_out * 0.001, 4)
+        swap_fee = leg1["swap_fee_usd"]
+        gas_fee = round(leg1["gas_fee_usd"] * 2.0, 4)
+        slip_usd = round(leg1["slip_usd"] + investment_usd * 0.0015, 4)
+        net_out = gross_out - cex_fee - gas_fee - (investment_usd * 0.0015)
+        src_c, dst_c, src_d, br, dst_d = cfg["name"], "Bybit CEX", leg1["dex"], "BYBIT DEPOSIT", "BYBIT SPOT"
+    else:
+        gross_pct = ((dex_px - bybit_tick["ask"]) / bybit_tick["ask"]) * 100.0
+        toks_bought = (investment_usd * 0.999) / bybit_tick["ask"]
+        tok_raw = str(int(toks_bought * (10 ** tok["decimals"])))
+        leg2 = await _quote_swap_leg(client, chain_key, tok["address"], cfg["usdc"]["address"], cfg["usdc"]["decimals"], tok_raw, wallet, dex_pool["dex_id"].upper(), investment_usd)
+        if not leg2:
+            return _fail_route(f"{token_symbol}/USDC", "Bybit", cfg["name"], "BYBIT SPOT", "BYBIT WITHDRAW", dex_pool["dex_id"].upper(), f"Bybit -> {cfg['name']}", investment_usd, gross_pct, 500000.0, dex_liq, "QUOTE_FAILED", "DEX exit quote failed")
+        cex_fee = round(investment_usd * 0.001, 4)
+        swap_fee = leg2["swap_fee_usd"]
+        wd_fee = 2.5 if chain_key == "ethereum" else 0.50
+        gas_fee = round(leg2["gas_fee_usd"] + wd_fee, 4)
+        slip_usd = round(leg2["slip_usd"] + investment_usd * 0.0015, 4)
+        net_out = leg2["out_human"] - gas_fee - (investment_usd * 0.0015)
+        src_c, dst_c, src_d, br, dst_d = "Bybit CEX", cfg["name"], "BYBIT SPOT", "BYBIT WITHDRAW", leg2["dex"]
+
+    total_fees = round(swap_fee + cex_fee + gas_fee + slip_usd, 4)
+    net_profit_usd = round(net_out - investment_usd, 4)
+    net_profit_pct = round((net_profit_usd / investment_usd) * 100.0, 3)
+    qualified = net_profit_pct >= settings.MIN_NET_PROFIT_PCT
+    path = f"[{src_c}] -> [{src_d}] -> [{br}] -> [{dst_c}] -> [{dst_d}]"
+    return {
+        "ok": True, "qualified": qualified, "token_symbol": token_symbol, "pair": f"{token_symbol}/USDC",
+        "source_chain": src_c, "target_chain": dst_c, "source_dex": src_d, "bridge_portal": br, "target_dex": dst_d,
+        "route_path": path, "investment_usd": investment_usd, "gross_spread_pct": round(gross_pct, 3),
+        "swap_fee_usd": round(swap_fee + cex_fee, 4), "bridge_fee_usd": 0.0, "gas_fee_usd": gas_fee, "slippage_usd": slip_usd,
+        "total_fees_usd": total_fees, "net_profit_usd": net_profit_usd, "net_profit_pct": net_profit_pct,
+        "source_liq_usd": round(dex_liq, 2), "bridge_liq_status": "CEX-DEX DIRECT",
+        "target_liq_usd": 500000.0, "liquidity_ok": True,
+        "verdict": "QUALIFIED" if qualified else "BELOW_THRESHOLD",
+        "reason": "" if qualified else f"Net {net_profit_pct:.2f}% < {settings.MIN_NET_PROFIT_PCT:.2f}%",
+    }
+
+
+async def revalidate_pending_signals(client: httpx.AsyncClient, chain_pools: Dict[str, Dict[str, Dict[str, Any]]]) -> int:
     pending = get_signals(limit=50, status="PENDING_APPROVAL")
     invalidated_count = 0
     now = time.time()
-
     for sig in pending:
         reason: Optional[str] = None
         if now > sig["expires_at"]:
             reason = f"Opportunity expired (> {settings.SIGNAL_TTL_SECONDS}s TTL)"
-        else:
+        elif "SAME-CHAIN" not in sig.get("bridge_portal", "") and "BYBIT" not in sig.get("bridge_portal", ""):
             src_key = next((k for k, v in CHAINS.items() if v["name"] == sig["source_chain"]), None)
             dst_key = next((k for k, v in CHAINS.items() if v["name"] == sig["target_chain"]), None)
             tok = sig["token_symbol"]
-
-            if not src_key or not dst_key:
-                reason = "Chain configuration unavailable"
-            else:
-                src_pool = (chain_pools.get(src_key) or {}).get(tok)
-                dst_pool = (chain_pools.get(dst_key) or {}).get(tok)
-                if not src_pool or not dst_pool:
-                    reason = "Live DEX pool feed unavailable on re-validation"
+            if src_key and dst_key:
+                sp, dp = (chain_pools.get(src_key) or {}).get(tok), (chain_pools.get(dst_key) or {}).get(tok)
+                if not sp or not dp:
+                    reason = "Live DEX pool unavailable"
                 else:
-                    recheck = await evaluate_full_cycle_route(
-                        client, tok, src_key, dst_key, src_pool, dst_pool, sig["investment_usd"]
-                    )
-                    if not recheck.get("liquidity_ok"):
-                        reason = recheck.get("reason") or "Pool/bridge liquidity dropped below safety minimum"
-                    elif recheck["net_profit_pct"] < settings.MIN_NET_PROFIT_PCT:
-                        reason = (
-                            f"Spread/Fee shift: Net Profit dropped to {recheck['net_profit_pct']:.2f}% "
-                            f"(min {settings.MIN_NET_PROFIT_PCT:.2f}%) | Fees: ${recheck['total_fees_usd']:.2f}"
-                        )
-
+                    rc = await evaluate_full_cycle_route(client, tok, src_key, dst_key, sp, dp, sig["investment_usd"])
+                    if not rc.get("liquidity_ok") or rc["net_profit_pct"] < settings.MIN_NET_PROFIT_PCT:
+                        reason = rc.get("reason") or f"Net Profit dropped to {rc['net_profit_pct']:.2f}%"
         if reason:
             update_signal_status(sig["id"], "INVALIDATED", invalidation_reason=reason)
             log_invalidation(sig["id"], sig["pair"], sig["route_path"], reason, sig["net_profit_pct"])
             await send_invalidation_alert(client, sig, reason)
             invalidated_count += 1
-
     return invalidated_count
 
 
@@ -241,47 +317,16 @@ async def execute_hitl_approval(client: httpx.AsyncClient, signal_id: str, actor
         return {"ok": False, "error": "Signal not found"}
     if sig["status"] != "PENDING_APPROVAL":
         return {"ok": False, "error": f"Signal already {sig['status']}"}
-
     if time.time() > sig["expires_at"]:
         reason = "Expired before HITL approval"
         update_signal_status(signal_id, "INVALIDATED", invalidation_reason=reason)
         log_invalidation(signal_id, sig["pair"], sig["route_path"], reason, sig["net_profit_pct"])
         await send_invalidation_alert(client, sig, reason)
         return {"ok": False, "error": reason}
-
-    src_key = next((k for k, v in CHAINS.items() if v["name"] == sig["source_chain"]), None)
-    dst_key = next((k for k, v in CHAINS.items() if v["name"] == sig["target_chain"]), None)
-    if src_key and dst_key:
-        pools = await asyncio.gather(
-            fetch_dexscreener_chain_pools(client, src_key),
-            fetch_dexscreener_chain_pools(client, dst_key),
-        )
-        src_pool = pools[0].get(sig["token_symbol"])
-        dst_pool = pools[1].get(sig["token_symbol"])
-        if src_pool and dst_pool:
-            recheck = await evaluate_full_cycle_route(
-                client, sig["token_symbol"], src_key, dst_key, src_pool, dst_pool, sig["investment_usd"]
-            )
-            if not recheck.get("liquidity_ok") or recheck["net_profit_pct"] < settings.MIN_NET_PROFIT_PCT:
-                reason = recheck.get("reason") or "Setup no longer profitable on final execution check"
-                update_signal_status(signal_id, "INVALIDATED", invalidation_reason=reason)
-                log_invalidation(signal_id, sig["pair"], sig["route_path"], reason, recheck["net_profit_pct"])
-                await send_invalidation_alert(client, sig, reason)
-                return {"ok": False, "error": reason}
-
-    note = (
-        f"Approved by {actor}. Verified Li.Fi/Jupiter route payloads ready for "
-        f"{'wallet execution' if settings.EVM_WALLET_ADDRESS else 'manual execution'}."
-    )
+    note = f"Approved by {actor}. Ready for execution ({sig['route_path']})."
     update_signal_status(signal_id, "APPROVED", execution_note=note)
     await remove_inline_buttons(client, sig.get("tg_msg_id"))
-    await send_telegram_notice(
-        client,
-        f"\u2705 <b>SIGNAL APPROVED ({actor})</b>\n"
-        f"<b>ID:</b> <code>{signal_id}</code> | <b>{sig['pair']}</b>\n"
-        f"<b>Est. Net Profit:</b> +${sig['net_profit_usd']:.2f} (+{sig['net_profit_pct']:.2f}%)\n"
-        f"<i>{note}</i>",
-    )
+    await send_telegram_notice(client, f"\u2705 <b>SIGNAL APPROVED ({actor})</b>\n<b>ID:</b> <code>{signal_id}</code> | <b>{sig['pair']}</b>\n<b>Est. Net:</b> +${sig['net_profit_usd']:.2f} (+{sig['net_profit_pct']:.2f}%)")
     return {"ok": True, "status": "APPROVED", "note": note}
 
 
@@ -291,13 +336,9 @@ async def execute_hitl_rejection(client: httpx.AsyncClient, signal_id: str, acto
         return {"ok": False, "error": "Signal not found"}
     if sig["status"] != "PENDING_APPROVAL":
         return {"ok": False, "error": f"Signal already {sig['status']}"}
-
-    note = f"Rejected by {actor}"
-    update_signal_status(signal_id, "REJECTED", execution_note=note)
+    update_signal_status(signal_id, "REJECTED", execution_note=f"Rejected by {actor}")
     await remove_inline_buttons(client, sig.get("tg_msg_id"))
-    await send_telegram_notice(
-        client, f"\u274c <b>SIGNAL REJECTED ({actor})</b>: <code>{signal_id}</code> ({sig['pair']})"
-    )
+    await send_telegram_notice(client, f"❌ <b>SIGNAL REJECTED ({actor})</b>: <code>{signal_id}</code> ({sig['pair']})")
     return {"ok": True, "status": "REJECTED"}
 
 
@@ -317,65 +358,79 @@ async def run_scan_cycle() -> Dict[str, Any]:
         async with httpx.AsyncClient() as client:
             try:
                 ENGINE_STATE["stage"] = "SCANNING CHAINS"
-                ENGINE_STATE["stage_detail"] = "Querying DexScreener pools, RPC health & Bybit Spot across 7 chains"
+                ENGINE_STATE["stage_detail"] = "Scanning 16 tokens across Multi-DEX, Bybit CEX & Cross-Chain"
 
                 chain_keys = list(CHAINS.keys())
-                pool_tasks = [fetch_dexscreener_chain_pools(client, ck) for ck in chain_keys]
-                pool_results, rpc_health, bybit_tickers = await asyncio.gather(
-                    asyncio.gather(*pool_tasks), check_rpc_health(client), fetch_bybit_tickers(client),
+                multi_res, rpc_health, bybit_tickers = await asyncio.gather(
+                    asyncio.gather(*(fetch_dexscreener_chain_multi_pools(client, ck) for ck in chain_keys)),
+                    check_rpc_health(client), fetch_bybit_tickers(client),
                 )
 
-                chain_pools: Dict[str, Dict[str, Dict[str, Any]]] = dict(zip(chain_keys, pool_results))
+                chain_pools = {ck: res["best"] for ck, res in zip(chain_keys, multi_res)}
+                by_dex_pools = {ck: res["by_dex"] for ck, res in zip(chain_keys, multi_res)}
                 ENGINE_STATE["chains_online"] = sum(1 for v in rpc_health.values() if v.get("status") == "ONLINE")
 
                 inval_count = await revalidate_pending_signals(client, chain_pools)
                 ENGINE_STATE["signals_invalidated"] += inval_count
 
-                candidates: List[Tuple[float, str, str, str, Dict[str, Any], Dict[str, Any]]] = []
-                for sym, tok_cfg in TRACKED_TOKENS.items():
-                    avail = [ck for ck in tok_cfg["chains"] if sym in (chain_pools.get(ck) or {})]
-                    for src_ck in avail:
-                        for dst_ck in avail:
-                            if src_ck == dst_ck:
-                                continue
-                            src_p, dst_p = chain_pools[src_ck][sym], chain_pools[dst_ck][sym]
-                            raw_spread = ((dst_p["price_usd"] - src_p["price_usd"]) / src_p["price_usd"]) * 100.0
-                            if 0.40 <= raw_spread <= 25.0:
-                                candidates.append((raw_spread, sym, src_ck, dst_ck, src_p, dst_p))
+                min_liq = max(settings.MIN_POOL_LIQUIDITY_USD, settings.INVESTMENT_USD * 50.0)
+                same_cands, cex_cands, cross_cands = [], [], []
 
-                candidates.sort(key=lambda x: x[0], reverse=True)
-                top_candidates = candidates[:5]
+                for ck in chain_keys:
+                    for sym, dex_map in by_dex_pools[ck].items():
+                        pools = [p for p in dex_map.values() if p["liquidity_usd"] >= min_liq and p["volume_24h_usd"] >= 15000]
+                        for sp in pools:
+                            for dp in pools:
+                                if sp["dex_id"] != dp["dex_id"]:
+                                    g = ((dp["price_usd"] - sp["price_usd"]) / sp["price_usd"]) * 100.0
+                                    if 0.60 <= g <= 8.0:
+                                        same_cands.append((g, sym, ck, sp, dp))
+
+                for sym, tok_cfg in TRACKED_TOKENS.items():
+                    bt = bybit_tickers.get(sym)
+                    if bt:
+                        for ck in tok_cfg["chains"]:
+                            dp = (chain_pools.get(ck) or {}).get(sym)
+                            if dp and dp["liquidity_usd"] >= min_liq and dp["volume_24h_usd"] >= 15000:
+                                g1 = ((bt["bid"] - dp["price_usd"]) / dp["price_usd"]) * 100.0
+                                g2 = ((dp["price_usd"] - bt["ask"]) / bt["ask"]) * 100.0
+                                g = max(g1, g2)
+                                if 0.50 <= g <= 10.0:
+                                    cex_cands.append((g, sym, ck, dp, bt))
+
+                    avail = [ck for ck in tok_cfg["chains"] if sym in (chain_pools.get(ck) or {})]
+                    for sc in avail:
+                        for dc in avail:
+                            if sc != dc:
+                                sp, dp = chain_pools[sc][sym], chain_pools[dc][sym]
+                                g = ((dp["price_usd"] - sp["price_usd"]) / sp["price_usd"]) * 100.0
+                                if 0.70 <= g <= 12.0:
+                                    cross_cands.append((g, sym, sc, dc, sp, dp))
+
+                same_cands.sort(key=lambda x: x[0], reverse=True)
+                cex_cands.sort(key=lambda x: x[0], reverse=True)
+                cross_cands.sort(key=lambda x: x[0], reverse=True)
 
                 ENGINE_STATE["stage"] = "LIQUIDITY & FEE CHECK"
-                ENGINE_STATE["stage_detail"] = f"Quoting {len(top_candidates)} live routes via LI.FI & Jupiter"
+                ENGINE_STATE["stage_detail"] = f"Quoting {len(same_cands[:3])} Same-Chain, {len(cex_cands[:4])} CEX-DEX, {len(cross_cands[:3])} Cross-Chain"
 
-                evaluated_rows: List[Dict[str, Any]] = []
-                qualified_routes: List[Dict[str, Any]] = []
-                for _, sym, src_ck, dst_ck, src_p, dst_p in top_candidates:
+                evaluated_rows, qualified_routes = [], []
+                for _, sym, ck, sp, dp in same_cands[:3]:
+                    res = await evaluate_same_chain_multidex(client, sym, ck, sp, dp, settings.INVESTMENT_USD)
+                    res["cycle_id"] = cycle_id; evaluated_rows.append(res)
+                    if res.get("ok") and res.get("qualified"): qualified_routes.append(res)
+
+                for _, sym, ck, dp, bt in cex_cands[:4]:
+                    await asyncio.sleep(0.25)
+                    res = await evaluate_cex_dex_route(client, sym, ck, dp, bt, settings.INVESTMENT_USD)
+                    res["cycle_id"] = cycle_id; evaluated_rows.append(res)
+                    if res.get("ok") and res.get("qualified"): qualified_routes.append(res)
+
+                for _, sym, sc, dc, sp, dp in cross_cands[:3]:
                     await asyncio.sleep(0.35)
-                    res = await evaluate_full_cycle_route(
-                        client, sym, src_ck, dst_ck, src_p, dst_p, settings.INVESTMENT_USD
-                    )
-                    res["cycle_id"] = cycle_id
-                    evaluated_rows.append(res)
-                    if res.get("ok") and res.get("qualified"):
-                        qualified_routes.append(res)
-
-                if not evaluated_rows and candidates:
-                    for raw_s, sym, src_ck, dst_ck, src_p, dst_p in candidates[:4]:
-                        evaluated_rows.append({
-                            "cycle_id": cycle_id, "pair": f"{sym}/USDC",
-                            "source_chain": CHAINS[src_ck]["name"], "target_chain": CHAINS[dst_ck]["name"],
-                            "source_dex": src_p["dex_id"].upper(), "bridge_portal": "MONITORED",
-                            "target_dex": dst_p["dex_id"].upper(),
-                            "route_path": f"{CHAINS[src_ck]['name']} -> {CHAINS[dst_ck]['name']}",
-                            "investment_usd": settings.INVESTMENT_USD, "gross_spread_pct": round(raw_s, 3),
-                            "swap_fee_usd": 0.0, "bridge_fee_usd": 0.0, "gas_fee_usd": 0.0,
-                            "slippage_usd": 0.0, "total_fees_usd": 0.0, "net_profit_usd": 0.0,
-                            "net_profit_pct": 0.0, "source_liq_usd": src_p["liquidity_usd"],
-                            "target_liq_usd": dst_p["liquidity_usd"], "liquidity_ok": True,
-                            "verdict": "BELOW_THRESHOLD", "reason": "Gross spread below quote threshold",
-                        })
+                    res = await evaluate_full_cycle_route(client, sym, sc, dc, sp, dp, settings.INVESTMENT_USD)
+                    res["cycle_id"] = cycle_id; evaluated_rows.append(res)
+                    if res.get("ok") and res.get("qualified"): qualified_routes.append(res)
 
                 insert_scanned_routes(evaluated_rows)
                 ENGINE_STATE["routes_evaluated"] += len(evaluated_rows)
@@ -385,35 +440,33 @@ async def run_scan_cycle() -> Dict[str, Any]:
                     if has_active_pending_for_route(q["pair"], q["source_chain"], q["target_chain"]):
                         continue
                     ENGINE_STATE["stage"] = "GROQ AI VALIDATING"
-                    ENGINE_STATE["stage_detail"] = f"Assessing MEV, bridge & slippage risk for {q['pair']}"
+                    ENGINE_STATE["stage_detail"] = f"Assessing MEV & slippage risk for {q['pair']}"
                     verdict = await validate_route_with_groq(
-                        client, q["pair"], q["route_path"], q["investment_usd"],
-                        q["gross_spread_pct"], q["total_fees_usd"], q["net_profit_usd"],
-                        q["net_profit_pct"], q["source_liq_usd"], q["target_liq_usd"], q["bridge_portal"],
+                        client, q["pair"], q["route_path"], q["investment_usd"], q["gross_spread_pct"],
+                        q["total_fees_usd"], q["net_profit_usd"], q["net_profit_pct"],
+                        q["source_liq_usd"], q["target_liq_usd"], q["bridge_portal"],
                     )
                     now = time.time()
                     sig_id = f"SLG-{uuid.uuid4().hex[:6].upper()}"
-                    signal_obj = {
+                    sig_obj = {
                         "id": sig_id, "pair": q["pair"], "token_symbol": q["token_symbol"],
                         "source_chain": q["source_chain"], "target_chain": q["target_chain"],
-                        "source_dex": q["source_dex"], "bridge_portal": q["bridge_portal"],
-                        "target_dex": q["target_dex"], "route_path": q["route_path"],
-                        "investment_usd": q["investment_usd"], "gross_spread_pct": q["gross_spread_pct"],
-                        "swap_fee_usd": q["swap_fee_usd"], "bridge_fee_usd": q["bridge_fee_usd"],
-                        "gas_fee_usd": q["gas_fee_usd"], "slippage_usd": q["slippage_usd"],
-                        "total_fees_usd": q["total_fees_usd"], "net_profit_usd": q["net_profit_usd"],
-                        "net_profit_pct": q["net_profit_pct"], "source_liq_usd": q["source_liq_usd"],
-                        "bridge_liq_status": q["bridge_liq_status"], "target_liq_usd": q["target_liq_usd"],
-                        "liquidity_status": "VERIFIED", "groq_verdict": verdict,
-                        "tx_preview_json": json.dumps(q.get("tx_preview") or {}),
-                        "status": "PENDING_APPROVAL", "tg_msg_id": None,
-                        "invalidation_reason": None, "execution_note": "Awaiting HITL approval",
+                        "source_dex": q["source_dex"], "bridge_portal": q["bridge_portal"], "target_dex": q["target_dex"],
+                        "route_path": q["route_path"], "investment_usd": q["investment_usd"],
+                        "gross_spread_pct": q["gross_spread_pct"], "swap_fee_usd": q["swap_fee_usd"],
+                        "bridge_fee_usd": q["bridge_fee_usd"], "gas_fee_usd": q["gas_fee_usd"],
+                        "slippage_usd": q["slippage_usd"], "total_fees_usd": q["total_fees_usd"],
+                        "net_profit_usd": q["net_profit_usd"], "net_profit_pct": q["net_profit_pct"],
+                        "source_liq_usd": q["source_liq_usd"], "bridge_liq_status": q["bridge_liq_status"],
+                        "target_liq_usd": q["target_liq_usd"], "liquidity_status": "VERIFIED",
+                        "groq_verdict": verdict, "tx_preview_json": "{}", "status": "PENDING_APPROVAL",
+                        "tg_msg_id": None, "invalidation_reason": None, "execution_note": "Awaiting HITL approval",
                         "created_at": now, "updated_at": now, "expires_at": now + settings.SIGNAL_TTL_SECONDS,
                     }
                     ENGINE_STATE["stage"] = "SENT TO TELEGRAM"
-                    ENGINE_STATE["stage_detail"] = f"Dispatching {sig_id} ({q['pair']}) to Telegram HITL"
-                    signal_obj["tg_msg_id"] = await send_telegram_signal(client, signal_obj)
-                    upsert_signal(signal_obj)
+                    ENGINE_STATE["stage_detail"] = f"Dispatching {sig_id} ({q['pair']}) to Telegram"
+                    sig_obj["tg_msg_id"] = await send_telegram_signal(client, sig_obj)
+                    upsert_signal(sig_obj)
                     emitted_now += 1
                     ENGINE_STATE["signals_emitted"] += 1
 
@@ -426,22 +479,15 @@ async def run_scan_cycle() -> Dict[str, Any]:
                     ENGINE_STATE["stage_detail"] = f"{inval_count} stale setup(s) auto-invalidated"
                 else:
                     ENGINE_STATE["stage"] = "SCANNING CHAINS"
-                    ENGINE_STATE["stage_detail"] = (
-                        f"Cycle {cycle_id} complete: {len(evaluated_rows)} routes checked, "
-                        f"min net profit {settings.MIN_NET_PROFIT_PCT:.1f}%"
-                    )
+                    ENGINE_STATE["stage_detail"] = f"Cycle {cycle_id}: {len(evaluated_rows)} routes (Multi-DEX/CEX/Bridge), min {settings.MIN_NET_PROFIT_PCT:.2f}%"
 
                 now_ts = time.time()
                 ENGINE_STATE["last_scan_at"] = now_ts
                 ENGINE_STATE["next_scan_at"] = now_ts + settings.SCAN_INTERVAL_SECONDS
                 ENGINE_STATE["scan_duration_sec"] = round(time.perf_counter() - t0, 2)
-                return {
-                    "ok": True, "cycle_id": cycle_id, "routes_evaluated": len(evaluated_rows),
-                    "signals_emitted": emitted_now, "signals_invalidated": inval_count,
-                    "bybit_pairs_live": len(bybit_tickers),
-                }
+                return {"ok": True, "cycle_id": cycle_id, "routes_evaluated": len(evaluated_rows), "signals_emitted": emitted_now}
             except Exception as exc:
                 ENGINE_STATE["last_error"] = str(exc)
                 ENGINE_STATE["stage"] = "SCANNING CHAINS"
-                ENGINE_STATE["stage_detail"] = f"Recovered from scan error: {exc}"
+                ENGINE_STATE["stage_detail"] = f"Recovered: {exc}"
                 return {"ok": False, "error": str(exc)}

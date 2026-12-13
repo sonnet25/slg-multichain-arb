@@ -74,6 +74,16 @@ def init_db() -> None:
                 );
                 """
             )
+            conn.execute("""
+                CREATE TABLE IF NOT EXISTS pending_closes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    signal_id TEXT NOT NULL, dst_chain_key TEXT NOT NULL,
+                    token_symbol TEXT NOT NULL, token_addr TEXT NOT NULL,
+                    pre_balance_raw TEXT NOT NULL, owner TEXT NOT NULL,
+                    status TEXT NOT NULL, tx_hash TEXT, note TEXT,
+                    created_at REAL NOT NULL, expires_at REAL NOT NULL
+                )
+            """)
             conn.commit()
         finally:
             conn.close()
@@ -250,5 +260,42 @@ def get_invalidation_logs(limit: int = 25) -> List[Dict[str, Any]]:
         try:
             rows = conn.execute("SELECT * FROM invalidation_logs ORDER BY id DESC LIMIT ?", (limit,)).fetchall()
             return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+
+def add_pending_close(signal_id: str, dst_chain_key: str, token_symbol: str, token_addr: str, pre_bal: str, owner: str) -> None:
+    now = time.time()
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                "INSERT INTO pending_closes (signal_id, dst_chain_key, token_symbol, token_addr, pre_balance_raw, owner, status, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, 'WAITING_ARRIVAL', ?, ?)",
+                (signal_id, dst_chain_key, token_symbol, token_addr, pre_bal, owner, now, now + 1800),
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+
+def get_pending_closes() -> List[Dict[str, Any]]:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            rows = conn.execute("SELECT * FROM pending_closes WHERE status = 'WAITING_ARRIVAL' ORDER BY id ASC").fetchall()
+            return [dict(r) for r in rows]
+        finally:
+            conn.close()
+
+
+def update_pending_close(close_id: int, status: str, tx_hash: Optional[str] = None, note: Optional[str] = None) -> None:
+    with _DB_LOCK:
+        conn = _connect()
+        try:
+            conn.execute(
+                "UPDATE pending_closes SET status = ?, tx_hash = COALESCE(?, tx_hash), note = COALESCE(?, note) WHERE id = ?",
+                (status, tx_hash, note, close_id),
+            )
+            conn.commit()
         finally:
             conn.close()

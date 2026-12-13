@@ -7,6 +7,8 @@ from typing import Any, Dict, List, Optional
 import httpx
 
 from backend.config import CHAINS, TRACKED_TOKENS, settings
+from backend.database import add_pending_close, get_pending_closes, update_pending_close, update_signal_status
+from backend.telegram_bot import send_telegram_notice
 
 EXPLORERS = {
     "arbitrum": "https://arbiscan.io/tx/",
@@ -314,6 +316,7 @@ async def execute_signal_auto(client: httpx.AsyncClient, sig: Dict[str, Any]) ->
             tx_links.append(r1["explorer"])
             tok_bal = await get_erc20_balance(client, src_key, tok_src["address"], owner)
             tok_dst = TRACKED_TOKENS[tok_sym]["chains"][dst_key]
+            pre_dst_bal = await get_erc20_balance(client, dst_key, tok_dst["address"], owner) if CHAINS[dst_key]["type"] == "EVM" else 0
             t2 = await _build_evm_swap_tx(client, src_key, dst_key, tok_src["address"], tok_dst["address"], str(tok_bal), owner)
             if not t2:
                 return {"ok": False, "status": "EXECUTION_FAILED", "note": f"Leg 1 ok ({r1['explorer']}), Bridge build failed"}
@@ -322,6 +325,45 @@ async def execute_signal_auto(client: httpx.AsyncClient, sig: Dict[str, Any]) ->
             if not r2["ok"]:
                 return {"ok": False, "status": "EXECUTION_FAILED", "note": r2["error"]}
             tx_links.append(r2["explorer"])
+            if CHAINS[dst_key]["type"] == "EVM":
+                add_pending_close(sig["id"], dst_key, tok_sym, tok_dst["address"], str(pre_dst_bal), owner)
+                return {"ok": True, "status": "EXECUTED", "note": " | ".join(tx_links) + f" | Auto-selling to USDC on {CHAINS[dst_key]['name']} on arrival"}
             return {"ok": True, "status": "EXECUTED", "note": " | ".join(tx_links)}
     except Exception as exc:
         return {"ok": False, "status": "EXECUTION_FAILED", "note": f"Execution error: {exc}"}
+
+
+
+async def process_pending_closes(client: httpx.AsyncClient) -> None:
+    priv = settings.EVM_WALLET_PRIVATE_KEY.strip()
+    if not priv:
+        return
+    for row in get_pending_closes():
+        dst_key, tok_sym = row["dst_chain_key"], row["token_symbol"]
+        if time.time() > row["expires_at"]:
+            update_pending_close(row["id"], "EXPIRED", note="30m bridge arrival timeout")
+            await send_telegram_notice(client, f"\u26a0\ufe0f <b>Cross-Chain Close Timeout:</b> <code>{row['signal_id']}</code> ({tok_sym} on {CHAINS[dst_key]['name']}). Check wallet manually.")
+            continue
+        try:
+            cur_bal = await get_erc20_balance(client, dst_key, row["token_addr"], row["owner"])
+            arrived = cur_bal - int(row["pre_balance_raw"])
+            if arrived <= 0:
+                continue
+            native_bal = int(await _rpc(client, dst_key, "eth_getBalance", [row["owner"], "latest"]), 16)
+            if native_bal == 0:
+                if row.get("note") != "NEEDS_GAS":
+                    update_pending_close(row["id"], "WAITING_ARRIVAL", note="NEEDS_GAS")
+                    await send_telegram_notice(client, f"\u26fd <b>Bridged {tok_sym} Arrived on {CHAINS[dst_key]['name']}!</b>\nSend $2 {CHAINS[dst_key]['native_symbol']} gas to finish auto-sell to USDC (<code>{row['signal_id']}</code>).")
+                continue
+            dst_usdc = CHAINS[dst_key]["usdc"]["address"]
+            t3 = await _build_evm_swap_tx(client, dst_key, dst_key, row["token_addr"], dst_usdc, str(arrived), row["owner"])
+            if not t3:
+                continue
+            await ensure_erc20_approval(client, dst_key, row["token_addr"], t3["approval"], arrived, row["owner"], priv)
+            r3 = await sign_and_send_tx(client, dst_key, t3["to"], t3["data"], t3["value"], priv, row["owner"], t3["gas"])
+            if r3["ok"]:
+                update_pending_close(row["id"], "CLOSED", tx_hash=r3["tx_hash"], note=r3["explorer"])
+                update_signal_status(row["signal_id"], "EXECUTED", execution_note=f"FULL CYCLE COMPLETE! Leg3 Exit: {r3['explorer']}")
+                await send_telegram_notice(client, f"\U0001f4b0 <b>FULL CYCLE COMPLETE!</b>\n<b>ID:</b> <code>{row['signal_id']}</code>\n<b>Sold {tok_sym} \u2192 USDC on {CHAINS[dst_key]['name']}:</b>\n{r3['explorer']}")
+        except Exception:
+            continue

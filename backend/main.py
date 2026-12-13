@@ -21,6 +21,20 @@ from backend.market_feeds import check_rpc_health, fetch_bybit_usdt_balance
 from backend.telegram_bot import answer_callback_query, send_telegram_notice
 
 _BG_TASK = None
+_CLOSER_TASK = None
+
+
+async def _closer_loop() -> None:
+    from backend.evm_executor import process_pending_closes
+    await asyncio.sleep(5)
+    while True:
+        try:
+            async with httpx.AsyncClient() as client:
+                await process_pending_closes(client)
+        except Exception:
+            pass
+        await asyncio.sleep(15)
+
 
 
 async def _background_scanner() -> None:
@@ -32,14 +46,16 @@ async def _background_scanner() -> None:
 
 @contextlib.asynccontextmanager
 async def lifespan(app: Starlette):
-    global _BG_TASK
+    global _BG_TASK, _CLOSER_TASK
     init_db()
     _BG_TASK = asyncio.create_task(_background_scanner())
+    _CLOSER_TASK = asyncio.create_task(_closer_loop())
     try:
         yield
     finally:
-        if _BG_TASK:
-            _BG_TASK.cancel()
+        for t in (_BG_TASK, _CLOSER_TASK):
+            if t:
+                t.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await _BG_TASK
 

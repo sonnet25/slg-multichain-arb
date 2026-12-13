@@ -324,6 +324,7 @@ async def revalidate_pending_signals(client: httpx.AsyncClient, chain_pools: Dic
 
 
 async def execute_hitl_approval(client: httpx.AsyncClient, signal_id: str, actor: str) -> Dict[str, Any]:
+    from backend.evm_executor import execute_signal_auto
     sig = get_signal(signal_id)
     if not sig:
         return {"ok": False, "error": "Signal not found"}
@@ -335,11 +336,21 @@ async def execute_hitl_approval(client: httpx.AsyncClient, signal_id: str, actor
         log_invalidation(signal_id, sig["pair"], sig["route_path"], reason, sig["net_profit_pct"])
         await send_invalidation_alert(client, sig, reason)
         return {"ok": False, "error": reason}
-    note = f"Approved by {actor}. Ready for execution ({sig['route_path']})."
-    update_signal_status(signal_id, "APPROVED", execution_note=note)
+
+    exec_res = await execute_signal_auto(client, sig)
+    final_status = exec_res.get("status", "APPROVED")
+    note = f"[{actor}] {exec_res.get('note', '')}"
+    update_signal_status(signal_id, final_status, execution_note=note)
     await remove_inline_buttons(client, sig.get("tg_msg_id"))
-    await send_telegram_notice(client, f"\u2705 <b>SIGNAL APPROVED ({actor})</b>\n<b>ID:</b> <code>{signal_id}</code> | <b>{sig['pair']}</b>\n<b>Est. Net:</b> +${sig['net_profit_usd']:.2f} (+{sig['net_profit_pct']:.2f}%)")
-    return {"ok": True, "status": "APPROVED", "note": note}
+    icon = "\U0001f680" if final_status == "EXECUTED" else "\u2705"
+    await send_telegram_notice(
+        client,
+        f"{icon} <b>SIGNAL {final_status} ({actor})</b>\n"
+        f"<b>ID:</b> <code>{signal_id}</code> | <b>{sig['pair']}</b>\n"
+        f"<b>Est. Net:</b> +${sig['net_profit_usd']:.2f} (+{sig['net_profit_pct']:.2f}%)\n"
+        f"<b>Details:</b> {exec_res.get('note', '')}",
+    )
+    return {"ok": True, "status": final_status, "note": note}
 
 
 async def execute_hitl_rejection(client: httpx.AsyncClient, signal_id: str, actor: str) -> Dict[str, Any]:

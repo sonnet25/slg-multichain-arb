@@ -56,8 +56,8 @@ async def lifespan(app: Starlette):
         for t in (_BG_TASK, _CLOSER_TASK):
             if t:
                 t.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await _BG_TASK
+                with contextlib.suppress(asyncio.CancelledError):
+                    await t
 
 
 async def health(request: Request) -> JSONResponse:

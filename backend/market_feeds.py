@@ -141,6 +141,7 @@ async def fetch_lifi_quote(
         "fromTokenAddress": from_token,
         "toTokenAddress": to_token,
         "fromAmount": from_amount_raw,
+        "fromAddress": settings.QUOTE_FALLBACK_SOL if from_chain_id == 1151111081099710 else settings.QUOTE_FALLBACK_EVM,
         "options": {"slippage": slippage, "order": "CHEAPEST", "maxPriceImpact": 0.05},
     }
 
@@ -176,7 +177,7 @@ async def fetch_lifi_quote(
         "fromChain": str(from_chain_id), "toChain": str(to_chain_id),
         "fromToken": from_token, "toToken": to_token,
         "fromAmount": from_amount_raw, "fromAddress": sim_addr,
-        "slippage": str(slippage), "order": "CHEAPEST", "maxPriceImpact": "0.05",
+        "slippage": str(slippage), "order": "CHEAPEST", "maxPriceImpact": "0.05", "skipSimulation": "true",
     }
     try:
         resp = await client.get("https://li.quest/v1/quote", params=params, headers=headers, timeout=HTTP_TIMEOUT)
@@ -211,6 +212,33 @@ async def fetch_jupiter_quote(
             continue
     return None
 
+
+
+async def fetch_paraswap_quote(
+    client: httpx.AsyncClient,
+    chain_id: int,
+    token_in: str,
+    token_out: str,
+    dec_in: int,
+    dec_out: int,
+    amount_raw: str,
+) -> Optional[Dict[str, Any]]:
+    try:
+        resp = await client.get(
+            "https://api.paraswap.io/prices",
+            params={
+                "srcToken": token_in, "destToken": token_out, "amount": amount_raw,
+                "srcDecimals": str(dec_in), "destDecimals": str(dec_out),
+                "network": str(chain_id), "side": "SELL", "version": "6.2",
+            },
+            timeout=HTTP_TIMEOUT,
+        )
+        if resp.status_code != 200:
+            return None
+        pr = resp.json().get("priceRoute")
+        return pr if pr and pr.get("destAmount") else None
+    except Exception:
+        return None
 
 async def fetch_bybit_tickers(client: httpx.AsyncClient) -> Dict[str, Dict[str, float]]:
     wanted = {cfg["bybit_symbol"]: sym for sym, cfg in TRACKED_TOKENS.items() if cfg.get("bybit_symbol")}

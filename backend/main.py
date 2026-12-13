@@ -212,6 +212,21 @@ async def api_telegram_check(request: Request) -> JSONResponse:
         "test_message_error": test_msg.get("description") if test_msg and not test_msg.get("ok") else None,
     })
 
+
+async def api_debug_quote(request: Request) -> JSONResponse:
+    from backend.market_feeds import fetch_kyberswap_quote, fetch_paraswap_quote, fetch_lifi_quote
+    usdc = "0xaf88d065e77c8cC2239327C5EDb3A432268e5831"
+    pendle = "0x0c880f6761F1af8d9Aa9C466984b80DAb9a8c9e8"
+    async with httpx.AsyncClient() as client:
+        ks = await fetch_kyberswap_quote(client, "arbitrum", usdc, pendle, "200000000")
+        ps = await fetch_paraswap_quote(client, 42161, usdc, pendle, 6, 18, "200000000")
+        lf = await fetch_lifi_quote(client, 42161, 42161, usdc, pendle, "200000000", "0x552008c0f6870c2f77e5cC1d2eb9bdff03e30Ea0")
+    return JSONResponse({
+        "kyberswap_ok": bool(ks), "paraswap_ok": bool(ps), "lifi_ok": bool(lf),
+        "kyberswap_out": (ks or {}).get("amountOut"), "paraswap_out": (ps or {}).get("destAmount"),
+        "lifi_out": ((lf or {}).get("estimate") or {}).get("toAmount"),
+    })
+
 routes = [
     Route("/", health, methods=["GET"]),
     Route("/health", health, methods=["GET"]),
@@ -224,6 +239,7 @@ routes = [
     Route("/api/liquidity-status", api_liquidity_status, methods=["GET"]),
     Route("/api/telegram/webhook", telegram_webhook, methods=["POST"]),
     Route("/api/telegram/check", api_telegram_check, methods=["GET"]),
+    Route("/api/debug-quote", api_debug_quote, methods=["GET"]),
 ]
 
 middleware = [Middleware(CORSMiddleware, allow_origins=["*"], allow_methods=["*"], allow_headers=["*"])]

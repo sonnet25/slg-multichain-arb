@@ -74,6 +74,17 @@ async def _quote_swap_leg(
         }
 
     cfg = CHAINS[chain_key]
+    dec_in = cfg["usdc"]["decimals"] if tok_in.lower() == cfg["usdc"]["address"].lower() else 18
+    ps = await fetch_paraswap_quote(client, cfg["lifi_id"], tok_in, tok_out, dec_in, dec_out, amount_raw)
+    if ps:
+        out_raw = str(ps["destAmount"])
+        out_human = int(out_raw) / (10 ** dec_out)
+        ref_usd = out_human if tok_out.lower() == cfg["usdc"]["address"].lower() else usd_notional
+        return {
+            "out_raw": out_raw, "out_human": out_human, "dex": "PARASWAP",
+            "swap_fee_usd": round(ref_usd * 0.002, 4), "gas_fee_usd": round(float(ps.get("gasCostUSD") or 0.05), 4),
+            "slip_usd": round(ref_usd * 0.003, 4), "has_tx": True,
+        }
     q = await fetch_lifi_quote(client, cfg["lifi_id"], cfg["lifi_id"], tok_in, tok_out, amount_raw, wallet)
     if not q:
         return None

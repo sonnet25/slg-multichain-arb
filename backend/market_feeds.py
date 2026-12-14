@@ -11,7 +11,31 @@ HTTP_TIMEOUT = httpx.Timeout(12.0, connect=6.0)
 VALID_QUOTES = {"USDC", "USDT", "WETH", "ETH", "SOL", "WSOL", "WBNB", "BNB", "POL", "WMATIC"}
 
 
-async def fetch_dexscreener_chain_multi_pools(client: httpx.AsyncClient, chain_key: str) -> Dict[str, Any]:
+async def fetch_dynamic_boosted_by_chain(client: httpx.AsyncClient) -> Dict[str, List[str]]:
+    out: Dict[str, List[str]] = {}
+    ds_to_key = {v["dexscreener_id"]: k for k, v in CHAINS.items()}
+    try:
+        resp = await client.get("https://api.dexscreener.com/token-boosts/top/v1", timeout=HTTP_TIMEOUT)
+        if resp.status_code != 200:
+            return out
+        items = resp.json()
+        if not isinstance(items, list):
+            return out
+        for it in items:
+            ck = ds_to_key.get(str(it.get("chainId") or "").lower())
+            addr = str(it.get("tokenAddress") or "").strip()
+            if ck and addr and ck != "ethereum":
+                lst = out.setdefault(ck, [])
+                if addr not in lst and len(lst) < 12:
+                    lst.append(addr)
+    except Exception:
+        pass
+    return out
+
+
+async def fetch_dexscreener_chain_multi_pools(
+    client: httpx.AsyncClient, chain_key: str, extra_addrs: Optional[List[str]] = None
+) -> Dict[str, Any]:
     ds_chain = CHAINS[chain_key]["dexscreener_id"]
     addr_to_sym: Dict[str, str] = {}
     addresses: List[str] = []
@@ -20,6 +44,9 @@ async def fetch_dexscreener_chain_multi_pools(client: httpx.AsyncClient, chain_k
             addr = tok_cfg["chains"][chain_key]["address"]
             addr_to_sym[addr.lower()] = sym
             addresses.append(addr)
+    for ea in (extra_addrs or []):
+        if ea.lower() not in addr_to_sym and len(addresses) < 30:
+            addresses.append(ea)
     if not addresses:
         return {"best": {}, "by_dex": {}}
 
@@ -34,8 +61,12 @@ async def fetch_dexscreener_chain_multi_pools(client: httpx.AsyncClient, chain_k
         if not isinstance(pairs, list):
             return {"best": {}, "by_dex": {}}
         for p in pairs:
-            sym = addr_to_sym.get(((p.get("baseToken") or {}).get("address") or "").lower())
-            if not sym:
+            base = p.get("baseToken") or {}
+            b_addr = str(base.get("address") or "")
+            if not b_addr:
+                continue
+            sym = addr_to_sym.get(b_addr.lower()) or str(base.get("symbol") or "").upper()
+            if not sym or len(sym) > 14:
                 continue
             quote_sym = str((p.get("quoteToken") or {}).get("symbol") or "").upper()
             if quote_sym not in VALID_QUOTES:
@@ -44,10 +75,10 @@ async def fetch_dexscreener_chain_multi_pools(client: httpx.AsyncClient, chain_k
             price_usd = float(p.get("priceUsd") or 0.0)
             vol_24h = float((p.get("volume") or {}).get("h24") or 0.0)
             dex_id = str(p.get("dexId") or "unknown").lower()
-            if price_usd <= 0 or liq_usd < 15000 or vol_24h < 5000:
+            if price_usd <= 0 or liq_usd < 25000 or vol_24h < 15000:
                 continue
             pool_obj = {
-                "symbol": sym, "chain": chain_key, "dex_id": dex_id,
+                "symbol": sym, "address": b_addr, "chain": chain_key, "dex_id": dex_id,
                 "pair_address": str(p.get("pairAddress") or ""), "quote_symbol": quote_sym,
                 "price_usd": price_usd, "liquidity_usd": liq_usd, "volume_24h_usd": vol_24h,
             }

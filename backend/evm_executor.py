@@ -252,7 +252,10 @@ async def execute_signal_auto(client: httpx.AsyncClient, sig: Dict[str, Any]) ->
         return {"ok": False, "status": "APPROVED", "note": f"Auto-execution supports EVM source chains; {sig['source_chain']} requires manual sign."}
 
     usdc_cfg = CHAINS[src_key]["usdc"]
-    tok_src = TRACKED_TOKENS[tok_sym]["chains"][src_key]
+    meta = json.loads(sig.get("tx_preview_json") or "{}")
+    tok_src = (TRACKED_TOKENS.get(tok_sym, {}).get("chains") or {}).get(src_key) or {"address": meta.get("tok_addr", ""), "decimals": int(meta.get("tok_decimals", 18))}
+    if not tok_src.get("address"):
+        return {"ok": False, "status": "APPROVED", "note": f"Token contract missing for {tok_sym}"}
     amt_usdc_raw = int(sig["investment_usd"] * (10 ** usdc_cfg["decimals"]))
 
     try:
